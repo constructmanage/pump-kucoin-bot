@@ -1,0 +1,282 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+XRP KuCoin volatility bot (single-pair) with:
+- Persistent state (buy -> hold -> sell)
+- Take-profit / stop-loss / trailing stop
+- Cooldown after fills
+- Simulation mode (default)
+- KuCoin public price fetch (no API key needed)
+- Clean logs to logs/xrp.txt
+
+Env (.env):
+  SYMBOL=XRP-USDT
+  SIMULATION=true
+  TRADE_AMOUNT_USDT=25
+  TAKE_PROFIT_PCT=0.012
+  STOP_LOSS_PCT=0.008
+  TRAILING_STOP_PCT=0.006
+  COOLDOWN_SEC=30
+  POLL_SEC=10
+"""
+
+import os, sys, time, math, json, logging, traceback
+from logging.handlers import RotatingFileHandler
+from collections import deque
+from typing import Tuple, Optional
+
+# -------------------- Paths & Config --------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+os.makedirs(LOG_DIR, exist_ok=True)
+
+LOG_FILE = os.path.join(LOG_DIR, "xrp.txt")
+STATE_FILE = os.path.join(LOG_DIR, "state.json")
+
+# Read env with safe defaults
+SYMBOL = os.getenv("SYMBOL", "XRP-USDT")
+SIMULATION = os.getenv("SIMULATION", "true").lower() == "true"
+TRADE_AMOUNT_USDT = float(os.getenv("TRADE_AMOUNT_USDT", "25"))
+
+TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "0.012"))      # 1.2%
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.008"))          # 0.8%
+TRAILING_STOP_PCT = float(os.getenv("TRAILING_STOP_PCT", "0.006"))  # 0.6%
+
+COOLDOWN_SEC = int(os.getenv("COOLDOWN_SEC", "30"))
+POLL_SEC = int(os.getenv("POLL_SEC", "10"))
+
+# EMA windows (you can tweak)
+EMA_FAST = int(os.getenv("EMA_FAST", "12"))
+EMA_SLOW = int(os.getenv("EMA_SLOW", "26"))
+if EMA_SLOW <= EMA_FAST:
+    EMA_SLOW = EMA_FAST + 2
+
+# -------------------- Logging --------------------
+logger = logging.getLogger("xrpbot")
+logger.setLevel(logging.INFO)
+fmt = logging.Formatter("[%(asctime)s UTC] %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
+fh = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3)
+fh.setFormatter(fmt)
+logger.addHandler(fh)
+sh = logging.StreamHandler(sys.stdout)
+sh.setFormatter(fmt)
+logger.addHandler(sh)
+
+def log(msg: str, level=logging.INFO):
+    logger.log(level, msg)
+
+# -------------------- State Persistence --------------------
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, "r") as f:
+            s = json.load(f)
+            # sanity defaults
+            s.setdefault("position", "FLAT")
+            s.setdefault("entry_price", None)
+            s.setdefault("qty", 0.0)
+            s.setdefault("peak_price", None)
+            s.setdefault("last_fill_ts", 0)
+            return s
+    except Exception:
+        return {
+            "position": "FLAT",      # "FLAT" or "LONG"
+            "entry_price": None,
+            "qty": 0.0,
+            "peak_price": None,
+            "last_fill_ts": 0,
+        }
+
+def save_state(state: dict):
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f)
+    except Exception as e:
+        log(f"[ERROR] Failed saving state: {e}", logging.ERROR)
+
+state = load_state()
+
+# -------------------- Price Feed (KuCoin public) --------------------
+def fetch_price_kucoin(symbol: str) -> Optional[float]:
+    """
+    Uses KuCoin public level1 endpoint (no auth):
+    GET https://api.kucoin.com/api/v1/market/orderbook/level1?symbol=XRP-USDT
+    """
+    import requests
+    url = "https://api.kucoin.com/api/v1/market/orderbook/level1"
+    try:
+        r = requests.get(url, params={"symbol": symbol}, timeout=6)
+        r.raise_for_status()
+        j = r.json()
+        # Expect: {"code":"200000","data":{"price":"0.6",...}}
+        data = j.get("data") or {}
+        price = float(data.get("price"))
+        return price
+    except Exception as e:
+        log(f"[WARN] fetch_price failed: {e}")
+        return None
+
+# -------------------- Indicators (EMA) --------------------
+def ema(prev: Optional[float], price: float, period: int) -> float:
+    if prev is None:
+        return price
+    k = 2 / (period + 1)
+    return price * k + prev * (1 - k)
+
+class EmaTracker:
+    def __init__(self, fast=EMA_FAST, slow=EMA_SLOW):
+        self.fast_p = fast
+        self.slow_p = slow
+        self.fast = None
+        self.slow = None
+        self.buf = deque(maxlen=max(slow, fast) * 3)
+
+    def update(self, price: float):
+        self.buf.append(price)
+        self.fast = ema(self.fast, price, self.fast_p)
+        self.slow = ema(self.slow, price, self.slow_p)
+
+    @property
+    def trend(self) -> str:
+        # simple trend: EMA fast vs slow
+        if self.fast is None or self.slow is None:
+            return "unknown"
+        return "up" if self.fast > self.slow else "down"
+
+ema_t = EmaTracker()
+
+# -------------------- Order/Fill Helpers --------------------
+def on_buy_filled(price: float, qty: float):
+    state["position"] = "LONG"
+    state["entry_price"] = float(price)
+    state["qty"] = float(qty)
+    state["peak_price"] = float(price)
+    state["last_fill_ts"] = time.time()
+    log(f"[STATE] BUY filled @ {price:.6f} qty={qty:.4f} -> LONG")
+    save_state(state)
+
+def on_sell_filled(price: float):
+    entry = state["entry_price"] or price
+    pnl = (price - entry) * (state["qty"] or 0.0)
+    pnl_pct = (price/entry - 1.0) * 100.0 if entry else 0.0
+    log(f"[STATE] SELL filled @ {price:.6f} -> FLAT | PnL: {pnl:.4f} USDT ({pnl_pct:.2f}%)")
+    state["position"] = "FLAT"
+    state["entry_price"] = None
+    state["qty"] = 0.0
+    state["peak_price"] = None
+    state["last_fill_ts"] = time.time()
+    save_state(state)
+
+def simulate_buy(market_price: float, usdt_amount: float):
+    # crude qty calc with 0.1 step to avoid zero-qty
+    qty = max(0.1, math.floor((usdt_amount / market_price) * 10) / 10.0)
+    on_buy_filled(market_price, qty)
+
+def simulate_sell(market_price: float):
+    on_sell_filled(market_price)
+
+# (Placeholders for live trading; wire your KuCoin client & call on_*_filled after real fills)
+def place_real_buy(price: float):
+    log("[TODO] place_real_buy not implemented; enable SIMULATION=true for now.", logging.WARNING)
+
+def place_real_sell(price: float):
+    log("[TODO] place_real_sell not implemented; enable SIMULATION=true for now.", logging.WARNING)
+
+# -------------------- Exit Logic --------------------
+def should_sell(price: float) -> Tuple[bool, str]:
+    if state["position"] != "LONG" or not state["entry_price"]:
+        return (False, "not in position")
+
+    entry = state["entry_price"]
+    peak  = state["peak_price"] or entry
+
+    # Take profit
+    if price >= entry * (1 + TAKE_PROFIT_PCT):
+        return (True, f"take_profit {TAKE_PROFIT_PCT*100:.2f}%")
+
+    # Trailing stop from peak
+    if peak > entry and price <= peak * (1 - TRAILING_STOP_PCT):
+        return (True, f"trailing_stop {TRAILING_STOP_PCT*100:.2f}% from peak {peak:.6f}")
+
+    # Hard stop loss
+    if price <= entry * (1 - STOP_LOSS_PCT):
+        return (True, f"stop_loss {STOP_LOSS_PCT*100:.2f}%")
+
+    return (False, f"hold entry={entry:.6f} peak={peak:.6f}")
+
+# -------------------- Entry Logic (BUY) --------------------
+def should_buy(trend: str) -> Tuple[bool, str]:
+    # Basic: require uptrend + we are FLAT
+    if trend == "up":
+        return (True, "trend_up")
+    return (False, f"trend_{trend}")
+
+# -------------------- Main Loop --------------------
+def main():
+    log("=== xrpbot starting ===")
+    log(f"[PARAMS] symbol={SYMBOL} sim={SIMULATION} usdt={TRADE_AMOUNT_USDT} "
+        f"tp={TAKE_PROFIT_PCT} sl={STOP_LOSS_PCT} trail={TRAILING_STOP_PCT} "
+        f"cooldown={COOLDOWN_SEC}s poll={POLL_SEC}s ema_fast={EMA_FAST} ema_slow={EMA_SLOW}")
+    log(f"[INIT] state={state}")
+
+    while True:
+        try:
+            # Cooldown after any fill
+            now = time.time()
+            if now - state["last_fill_ts"] < COOLDOWN_SEC:
+                remain = COOLDOWN_SEC - int(now - state["last_fill_ts"])
+                log(f"[COOLDOWN] waiting {remain}s")
+                time.sleep(min(POLL_SEC, max(1, remain)))
+                continue
+
+            price = fetch_price_kucoin(SYMBOL)
+            if price is None:
+                time.sleep(POLL_SEC)
+                continue
+
+            # Update indicators
+            ema_t.update(price)
+            trend = ema_t.trend
+
+            # Track peak while LONG
+            if state["position"] == "LONG":
+                state["peak_price"] = max(state["peak_price"] or price, price)
+                # persist occasionally
+                if int(now) % 30 == 0:
+                    save_state(state)
+
+            log(f"[MARKET] price={price:.6f} trend={trend}")
+            log(f"[STATE] pos={state['position']} entry={state['entry_price']} peak={state['peak_price']} qty={state['qty']}")
+
+            if state["position"] == "FLAT":
+                buy, reason = should_buy(trend)
+                if buy:
+                    log(f"[DECISION] BUY signal @ {price:.6f} | reason={reason}")
+                    if SIMULATION:
+                        simulate_buy(price, TRADE_AMOUNT_USDT)
+                    else:
+                        place_real_buy(price)  # then call on_buy_filled(fill_price, qty)
+                else:
+                    log(f"[DECISION] NO-BUY | reason={reason} | price={price:.6f}")
+
+            elif state["position"] == "LONG":
+                sell, reason = should_sell(price)
+                log(f"[DECISION] LONG check SELL? {sell} | {reason} | price={price:.6f} entry={state['entry_price']:.6f} peak={state['peak_price']:.6f}")
+                if sell:
+                    if SIMULATION:
+                        simulate_sell(price)
+                    else:
+                        place_real_sell(price)  # then call on_sell_filled(fill_price)
+
+            time.sleep(POLL_SEC)
+
+        except KeyboardInterrupt:
+            log("[INFO] Stopping by user.")
+            break
+        except Exception as e:
+            log(f"[ERROR] loop exception: {e}\n{traceback.format_exc()}", logging.ERROR)
+            time.sleep(POLL_SEC)
+
+if __name__ == "__main__":
+    main()
+

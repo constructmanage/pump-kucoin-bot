@@ -1,0 +1,1 @@
+/home/ubuntu/shared/trade_logger.py

@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# Single-position bot: BUY -> SELL -> BUY… (5m closed-candle trading, 100 USDT entries)
+# Uses ccxt public client for real candles even in SIMULATION=true and only acts once per new candle.
+import os, sys, time, json
+from datetime import datetime
+
+# --- tiny .env loader ---
+def load_dotenv(path):
+    try:
+        with open(path) as f:
+            for line in f:
+                line=line.strip()
+                if not line or line.startswith("#") or "=" not in line: continue
+                k,v = line.split("=",1); os.environ.setdefault(k.strip(), v.strip())
+    except FileNotFoundError:
+        pass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(HERE, ".env"))
+
+# --- config ---
+SYMBOL_ENV   = os.environ.get("SYMBOL", "XRP-USDT")
+COIN         = SYMBOL_ENV.split("-")[0].lower()
+SYMBOL_CX    = SYMBOL_ENV.replace("-", "/")   # e.g. XRP/USDT
+FETCH_SYMBOL_CX = os.environ.get("FETCH_SYMBOL", SYMBOL_CX)  # override feed if needed
+SIMULATION   = os.environ.get("SIMULATION", "true").lower() == "true"
+TRADE_USDT   = float(os.environ.get("TRADE_AMOUNT_USDT", "100"))
+CANDLE_INTERVAL = "5m"                        # forced 5-minute bars
+TP_PCT       = float(os.environ.get("TP_PCT", "0.008"))      # 0.8% TP
+SL_PCT       = float(os.environ.get("SL_PCT", "0.010"))      # 1.0% SL
+POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "20"))     # loop tick
+
+LOG_DIR = os.path.join(HERE, "logs"); os.makedirs(LOG_DIR, exist_ok=True)
+LOG_TXT = os.path.join(LOG_DIR, f"{COIN}.txt")
+
+def log(msg):
+    ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"; print(line, flush=True)
+    try:
+        with open(LOG_TXT, "a") as f: f.write(line + "\n")
+    except Exception: pass
+
+# --- local helpers ---
+from position_guard import PositionGuard
+from trade_logger import TradeLogger
+guard = PositionGuard(os.path.join(LOG_DIR, "position_state.json"))
+tlog  = TradeLogger(coin=COIN, log_dir=LOG_DIR)
+
+# --- public market-data client (SIM & LIVE) ---
+data_exchange = None
+try:
+    import ccxt
+    data_exchange = ccxt.kucoin()
+    data_exchange.load_markets()
+    if FETCH_SYMBOL_CX not in data_exchange.markets:
+        log(f"WARNING: {FETCH_SYMBOL_CX} not found in public markets (will still try).")
+except Exception as e:
+    log(f"Public data client not available: {e} (will fall back to synthetic)")
+
+# --- optional live client (only if SIMULATION=false) ---
+exchange = None
+if not SIMULATION:
+    try:
+        exchange = ccxt.kucoin({
+            "apiKey": os.environ.get("KUCOIN_API_KEY", ""),
+            "secret": os.environ.get("KUCOIN_API_SECRET", ""),
+            "password": os.environ.get("KUCOIN_API_PASSPHRASE", ""),
+            "options": {"defaultType": "spot"}
+        })
+        exchange.load_markets()
+        if SYMBOL_CX not in exchange.markets:
+            raise RuntimeError(f"{SYMBOL_CX} not listed")
+        log(f"Live mode: ccxt ready for {SYMBOL_CX}")
+    except Exception as e:
+        log(f"Live init failed: {e} — using SIMULATION")
+        SIMULATION = True
+# --- market data ---
+_last_price = None
+_last_closed_ts = None
+
+def fetch_last_closed():
+    """
+    Return (closed_candle_ts_ms, close_price_float) for the last *closed* 5m candle.
+    Uses public client if possible; falls back gracefully.
+    """
+    global _last_price, _last_closed_ts
+    try:
+        if data_exchange:
+            # Get 3 candles; the last closed is index -2 (second from end)
+            ohlcv = data_exchange.fetch_ohlcv(FETCH_SYMBOL_CX, timeframe=CANDLE_INTERVAL, limit=3)
+            ts_ms, close = int(ohlcv[-2][0]), float(ohlcv[-2][4])
+            _last_price, _last_closed_ts = close, ts_ms
+            return ts_ms, close
+        if exchange:
+            ohlcv = exchange.fetch_ohlcv(SYMBOL_CX, timeframe=CANDLE_INTERVAL, limit=3)
+            ts_ms, close = int(ohlcv[-2][0]), float(ohlcv[-2][4])
+            _last_price, _last_closed_ts = close, ts_ms
+            return ts_ms, close
+        # fallback synthetic (rare)
+        _last_price = (_last_price * (1.0 + 0.0005)) if _last_price else 1.0
+        # fake a ts that advances by 5m each call to avoid re-trading same candle
+        _last_closed_ts = (_last_closed_ts + 300000) if _last_closed_ts else int(time.time()//300*300000)
+        return _last_closed_ts, _last_price
+    except Exception:
+        if _last_price is not None and _last_closed_ts is not None:
+            return _last_closed_ts, _last_price
+        raise
+
+def round_base_amount(amount):
+    try:
+        if exchange:
+            m = exchange.markets[SYMBOL_CX]
+            amt = float(exchange.amount_to_precision(SYMBOL_CX, amount))
+            step_min = m.get("limits", {}).get("amount", {}).get("min")
+            if step_min and amt < float(step_min): amt = float(step_min)
+            return amt
+    except Exception: pass
+    return float(f"{amount:.6f}")
+
+def place_buy(usdt_budget, price_hint):
+    price = float(price_hint); qty = round_base_amount(usdt_budget / price)
+    if SIMULATION or exchange is None:
+        log(f"SIM BUY req ~{qty} {COIN.upper()} @ ~{price} (USDT {usdt_budget})")
+        return qty, price
+    log(f"LIVE BUY market qty={qty} @ ~{price}")
+    order = exchange.create_market_buy_order(SYMBOL_CX, qty)
+    filled = order.get("filled") or order.get("amount") or qty
+    avg    = order.get("average") or price
+    return float(filled), float(avg)
+
+def place_sell(qty_hint, price_hint):
+    price = float(price_hint); qty = round_base_amount(qty_hint)
+    if SIMULATION or exchange is None:
+        log(f"SIM SELL req ~{qty} {COIN.upper()} @ ~{price}")
+        return qty, price
+    log(f"LIVE SELL market qty={qty} @ ~{price}")
+    order = exchange.create_market_sell_order(SYMBOL_CX, qty)
+    filled = order.get("filled") or order.get("amount") or qty
+    avg    = order.get("average") or price
+    return float(filled), float(avg)
+
+def _safe_guard_state():
+    try:
+        with open(os.path.join(LOG_DIR, "position_state.json")) as f:
+            return json.load(f)
+    except Exception:
+        return {"in_position": False, "qty": 0.0, "avg_price": 0.0}
+def loop():
+    log(f"=== START {COIN.upper()} | SIM={SIMULATION} | TF=5m (closed) | USDT={TRADE_USDT} ===")
+    entry_price = None; entry_qty = None
+    last_processed_ts = None     # candle timestamp we acted on
+    cooldown_until = 0
+
+    while True:
+        try:
+            now = time.time()
+            ts_ms, close_px = fetch_last_closed()  # last *closed* candle
+
+            # Only act once per new 5m candle
+            if ts_ms != last_processed_ts:
+                last_processed_ts = ts_ms
+
+                if not guard.in_position():
+                    if now >= cooldown_until:
+                        qty, price = place_buy(TRADE_USDT, close_px)
+                        guard.enter(qty=qty, avg_price=price)
+                        tlog.record_buy(qty=qty, price_usdt=price)
+                        entry_price, entry_qty = price, qty
+                        log(f"Entered position (candle {ts_ms}) qty={qty} price={price}")
+                else:
+                    if entry_price is None:
+                        st = _safe_guard_state()
+                        entry_price = st.get("avg_price", close_px)
+                        entry_qty   = st.get("qty", 0.0)
+
+                    change = (close_px - entry_price) / entry_price
+                    take   = change >= TP_PCT
+                    stop   = change <= -SL_PCT
+                    if take or stop:
+                        qty, price = place_sell(entry_qty, close_px)
+                        tlog.record_sell(qty=qty, price_usdt=price)
+                        guard.exit()
+                        log(f"Exited position (candle {ts_ms}) qty={qty} price={price} change={change:.4%}")
+                        cooldown_until = time.time() + max(10, POLL_SECONDS)
+
+            time.sleep(POLL_SECONDS)
+        except KeyboardInterrupt:
+            log("Stop requested."); break
+        except Exception as e:
+            log(f"ERROR: {e}"); time.sleep(POLL_SECONDS)
+
+if __name__ == "__main__":
+    loop()

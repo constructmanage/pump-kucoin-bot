@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+# Single-position bot: BUY -> SELL -> BUY... (5m candles, 100 USDT entries by default)
+import os, sys, time, json
+from datetime import datetime
+
+# --- tiny .env loader ---
+def load_dotenv(path):
+    try:
+        with open(path) as f:
+            for line in f:
+                line=line.strip()
+                if not line or line.startswith("#") or "=" not in line: continue
+                k,v = line.split("=",1); os.environ.setdefault(k.strip(), v.strip())
+    except FileNotFoundError:
+        pass
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(HERE, ".env"))
+
+# --- config ---
+SYMBOL_ENV   = os.environ.get("SYMBOL", "XRP-USDT")
+COIN         = SYMBOL_ENV.split("-")[0].lower()
+SYMBOL_CX    = SYMBOL_ENV.replace("-", "/")   # e.g. XRP/USDT
+SIMULATION   = os.environ.get("SIMULATION", "true").lower() == "true"
+TRADE_USDT   = float(os.environ.get("TRADE_AMOUNT_USDT", "100"))
+CANDLE_INTERVAL = "5m"
+TP_PCT       = float(os.environ.get("TP_PCT", "0.008"))
+SL_PCT       = float(os.environ.get("SL_PCT", "0.010"))
+POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "20"))
+
+LOG_DIR = os.path.join(HERE, "logs"); os.makedirs(LOG_DIR, exist_ok=True)
+LOG_TXT = os.path.join(LOG_DIR, f"{COIN}.txt")
+
+def log(msg):
+    ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}"; print(line, flush=True)
+    try:
+        with open(LOG_TXT, "a") as f: f.write(line + "\n")
+    except Exception: pass
+
+# --- local helpers ---
+from position_guard import PositionGuard
+from trade_logger import TradeLogger
+guard = PositionGuard(os.path.join(LOG_DIR, "position_state.json"))
+tlog  = TradeLogger(coin=COIN, log_dir=LOG_DIR)
+
+# --- optional ccxt live mode ---
+exchange = None
+if not SIMULATION:
+    try:
+        import ccxt
+        exchange = ccxt.kucoin({
+            "apiKey": os.environ.get("KUCOIN_API_KEY", ""),
+            "secret": os.environ.get("KUCOIN_API_SECRET", ""),
+            "password": os.environ.get("KUCOIN_API_PASSPHRASE", ""),
+            "options": {"defaultType": "spot"}
+        })
+        exchange.load_markets()
+        if SYMBOL_CX not in exchange.markets:
+            raise RuntimeError(f"{SYMBOL_CX} not listed")
+        log(f"Live mode: ccxt ready for {SYMBOL_CX}")
+    except Exception as e:
+        log(f"Live init failed: {e} — using SIMULATION")
+        SIMULATION = True
+
+# --- market data ---
+last_price_cache = None
+def fetch_last_close():
+    global last_price_cache
+    try:
+        if exchange:
+            ohlcv = exchange.fetch_ohlcv(SYMBOL_CX, timeframe=CANDLE_INTERVAL, limit=2)
+            price = float(ohlcv[-1][4]); last_price_cache = price; return price
+        else:
+            last_price_cache = last_price_cache * (1.0 + 0.0005) if last_price_cache else 1.0
+            return last_price_cache
+    except Exception:
+        if last_price_cache is not None: return last_price_cache
+        raise
+
+def round_base_amount(amount):
+    try:
+        if exchange:
+            m = exchange.markets[SYMBOL_CX]
+            amt = float(exchange.amount_to_precision(SYMBOL_CX, amount))
+            step_min = m.get("limits", {}).get("amount", {}).get("min")
+            if step_min and amt < float(step_min): amt = float(step_min)
+            return amt
+    except Exception: pass
+    return float(f"{amount:.6f}")
+
+def place_buy(usdt_budget, price_hint):
+    if SIMULATION or exchange is None:
+        price = float(price_hint); qty = round_base_amount(usdt_budget / price)
+        log(f"SIM BUY req ~{qty} {COIN.upper()} @ ~{price} (USDT {usdt_budget})")
+        return qty, price
+    price = fetch_last_close(); qty = round_base_amount(usdt_budget / price)
+    log(f"LIVE BUY market qty={qty} @ ~{price}")
+    order = exchange.create_market_buy_order(SYMBOL_CX, qty)
+    filled = order.get("filled") or order.get("amount") or qty
+    avg    = order.get("average") or price
+    return float(filled), float(avg)
+
+def place_sell(qty_hint, price_hint):
+    if SIMULATION or exchange is None:
+        price = float(price_hint); qty = round_base_amount(qty_hint)
+        log(f"SIM SELL req ~{qty} {COIN.upper()} @ ~{price}")
+        return qty, price
+    price = fetch_last_close(); qty = round_base_amount(qty_hint)
+    log(f"LIVE SELL market qty={qty} @ ~{price}")
+    order = exchange.create_market_sell_order(SYMBOL_CX, qty)
+    filled = order.get("filled") or order.get("amount") or qty
+    avg    = order.get("average") or price
+    return float(filled), float(avg)
+
+def _safe_guard_state():
+    try:
+        with open(os.path.join(LOG_DIR, "position_state.json")) as f:
+            return json.load(f)
+    except Exception:
+        return {"in_position": False, "qty": 0.0, "avg_price": 0.0}
+    return float(f"{amount:.6f}")
+
+def place_buy(usdt_budget, price_hint):
+    if SIMULATION or exchange is None:
+        price = float(price_hint); qty = round_base_amount(usdt_budget / price)
+        log(f"SIM BUY req ~{qty} {COIN.upper()} @ ~{price} (USDT {usdt_budget})")
+        return qty, price
+    price = fetch_last_close(); qty = round_base_amount(usdt_budget / price)
+    log(f"LIVE BUY market qty={qty} @ ~{price}")
+    order = exchange.create_market_buy_order(SYMBOL_CX, qty)
+    filled = order.get("filled") or order.get("amount") or qty
+    avg    = order.get("average") or price
+    return float(filled), float(avg)
+
+def place_sell(qty_hint, price_hint):
+    if SIMULATION or exchange is None:
+        price = float(price_hint); qty = round_base_amount(qty_hint)
+        log(f"SIM SELL req ~{qty} {COIN.upper()} @ ~{price}")
+        return qty, price
+    price = fetch_last_close(); qty = round_base_amount(qty_hint)
+    log(f"LIVE SELL market qty={qty} @ ~{price}")
+    order = exchange.create_market_sell_order(SYMBOL_CX, qty)
+    filled = order.get("filled") or order.get("amount") or qty
+    avg    = order.get("average") or price
+    return float(filled), float(avg)
+
+def _safe_guard_state():
+    try:
+        with open(os.path.join(LOG_DIR, "position_state.json")) as f:
+            return json.load(f)
+    except Exception:
+        return {"in_position": False, "qty": 0.0, "avg_price": 0.0}
+    return float(f"{amount:.6f}")
+
+def place_buy(usdt_budget, price_hint):
+    if SIMULATION or exchange is None:
+        price = float(price_hint); qty = round_base_amount(usdt_budget / price)
+        log(f"SIM BUY req ~{qty} {COIN.upper()} @ ~{price} (USDT {usdt_budget})")
+        return qty, price
+    price = fetch_last_close(); qty = round_base_amount(usdt_budget / price)
+    log(f"LIVE BUY market qty={qty} @ ~{price}")
+    order = exchange.create_market_buy_order(SYMBOL_CX, qty)
+    filled = order.get("filled") or order.get("amount") or qty
+    avg    = order.get("average") or price
+    return float(filled), float(avg)
+
+def place_sell(qty_hint, price_hint):
+    if SIMULATION or exchange is None:
+        price = float(price_hint); qty = round_base_amount(qty_hint)
+        log(f"SIM SELL req ~{qty} {COIN.upper()} @ ~{price}")
+        return qty, price
+    price = fetch_last_close(); qty = round_base_amount(qty_hint)
+    log(f"LIVE SELL market qty={qty} @ ~{price}")
+    order = exchange.create_market_sell_order(SYMBOL_CX, qty)
+    filled = order.get("filled") or order.get("amount") or qty
+    avg    = order.get("average") or price
+    return float(filled), float(avg)
+
+def _safe_guard_state():
+    try:
+        with open(os.path.join(LOG_DIR, "position_state.json")) as f:
+            return json.load(f)
+    except Exception:
+        return {"in_position": False, "qty": 0.0, "avg_price": 0.0}
+def loop():
+    log(f"=== START {COIN.upper()} | SIM={SIMULATION} | TF=5m | USDT={TRADE_USDT} ===")
+    entry_price = None; entry_qty = None; cooldown_until = 0
+    while True:
+        try:
+            now = time.time()
+            px = fetch_last_close()
+
+            # FLAT -> consider BUY
+            if not guard.in_position():
+                if now >= cooldown_until:
+                    qty, price = place_buy(TRADE_USDT, px)
+                    guard.enter(qty=qty, avg_price=price)
+                    tlog.record_buy(qty=qty, price_usdt=price)
+                    entry_price, entry_qty = price, qty
+                    log(f"Entered position qty={qty} price={price}")
+            else:
+                # IN POSITION -> check TP/SL
+                if entry_price is None:
+                    st = _safe_guard_state()
+                    entry_price = st.get("avg_price", px)
+                    entry_qty   = st.get("qty", 0.0)
+
+                change = (px - entry_price) / entry_price
+                take   = change >= TP_PCT
+                stop   = change <= -SL_PCT
+                if take or stop:
+                    qty, price = place_sell(entry_qty, px)
+                    tlog.record_sell(qty=qty, price_usdt=price)
+                    guard.exit()
+                    log(f"Exited position qty={qty} price={price} change={change:.4%}")
+                    cooldown_until = time.time() + max(10, POLL_SECONDS)
+
+            time.sleep(POLL_SECONDS)
+        except KeyboardInterrupt:
+            log("Stop requested."); break
+        except Exception as e:
+            log(f"ERROR: {e}"); time.sleep(POLL_SECONDS)
+
+if __name__ == "__main__":
+    loop()

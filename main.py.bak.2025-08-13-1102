@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+"""
+XRP KuCoin volatility bot (single-pair) with:
+- Persistent state (buy → hold → sell)
+- Take-profit / stop-loss / trailing stop
+- Cooldown after fills
+- Simulation mode (default)
+- Stricter entries: EMA trend + RSI window & slope + MACD histogram & slope + volume filter (+ optional breakout)
+- KuCoin public price & candles
+- Clean logs to logs/xrp.txt
+
+Env (.env):
+  SYMBOL=XRP-USDT
+  SIMULATION=true
+  TRADE_AMOUNT_USDT=25
+  TAKE_PROFIT_PCT=0.012
+  STOP_LOSS_PCT=0.008
+  TRAILING_STOP_PCT=0.006
+  COOLDOWN_SEC=30
+  POLL_SEC=10
+
+  # Entry tuning (defaults shown)
+  EMA_FAST=12
+  EMA_SLOW=26
+  EMA_GAP_MIN_PCT=0.001     # 0.10% min gap between fast and slow
+  RSI_MIN=45
+  RSI_MAX=70
+  RSI_SLOPE_LOOKBACK=4
+  MACD_FAST=12
+  MACD_SLOW=26
+  MACD_SIGNAL=9
+  VOL_LOOKBACK=20
+  VOL_MULT=1.20             # current vol >= 1.2x recent avg
+  USE_BREAKOUT=true
+  HH_LOOKBACK=30            # bars to look back for breakout high
+"""
+
+import os, sys, time, math, json, logging, traceback
+from logging.handlers import RotatingFileHandler
+from typing import Optional, Tuple, List
+
+# -------------------- Paths & Config --------------------
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_DIR = os.path.join(BASE_DIR, "logs")
+os.makedirs(LOG_DIR, exist_ok=True)
+
+LOG_FILE = os.path.join(LOG_DIR, "xrp.txt")
+STATE_FILE = os.path.join(LOG_DIR, "state.json")
+
+# Core env
+SYMBOL = os.getenv("SYMBOL", "XRP-USDT")
+SIMULATION = os.getenv("SIMULATION", "true").lower() == "true"
+TRADE_AMOUNT_USDT = float(os.getenv("TRADE_AMOUNT_USDT", "25"))
+
+TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "0.012"))      # 1.2%
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.008"))          # 0.8%
+TRAILING_STOP_PCT = float(os.getenv("TRAILING_STOP_PCT", "0.006"))  # 0.6%
+
+COOLDOWN_SEC = int(os.getenv("COOLDOWN_SEC", "30"))
+POLL_SEC = int(os.getenv("POLL_SEC", "10"))
+
+# Entry tuning
+EMA_FAST = int(os.getenv("EMA_FAST", "12"))
+EMA_SLOW = int(os.getenv("EMA_SLOW", "26"))
+if EMA_SLOW <= EMA_FAST:
+    EMA_SLOW = EMA_FAST + 2
+
+EMA_GAP_MIN_PCT = float(os.getenv("EMA_GAP_MIN_PCT", "0.001"))  # 0.10%
+
+RSI_MIN = float(os.getenv("RSI_MIN", "45"))
+RSI_MAX = float(os.getenv("RSI_MAX", "70"))
+RSI_SLOPE_LOOKBACK = int(os.getenv("RSI_SLOPE_LOOKBACK", "4"))
+
+MACD_FAST = int(os.getenv("MACD_FAST", "12"))
+MACD_SLOW = int(os.getenv("MACD_SLOW", "26"))
+MACD_SIGNAL = int(os.getenv("MACD_SIGNAL", "9"))
+
+VOL_LOOKBACK = int(os.getenv("VOL_LOOKBACK", "20"))
+VOL_MULT = float(os.getenv("VOL_MULT", "1.20"))
+
+USE_BREAKOUT = os.getenv("USE_BREAKOUT", "true").lower() == "true"
+HH_LOOKBACK = int(os.getenv("HH_LOOKBACK", "30"))
+
+# -------------------- Logging --------------------
+logger = logging.getLogger("xrpbot")
+logger.setLevel(logging.INFO)
+fmt = logging.Formatter("[%(asctime)s UTC] %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
+fh = RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3)
+fh.setFormatter(fmt)
+logger.addHandler(fh)
+sh = logging.StreamHandler(sys.stdout)
+sh.setFormatter(fmt)
+logger.addHandler(sh)
+
+def log(msg: str, level=logging.INFO):
+    logger.log(level, msg)
+
+# -------------------- State --------------------
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, "r") as f:
+            s = json.load(f)
+            s.setdefault("position", "FLAT")
+            s.setdefault("entry_price", None)
+            s.setdefault("qty", 0.0)
+            s.setdefault("peak_price", None)
+            s.setdefault("last_fill_ts", 0)
+            return s
+    except Exception:
+        return {"position":"FLAT","entry_price":None,"qty":0.0,"peak_price":None,"last_fill_ts":0}
+
+def save_state(state: dict):
+    try:
+        with open(STATE_FILE, "w") as f:
+            json.dump(state, f)
+    except Exception as e:
+        log(f"[ERROR] Failed saving state: {e}", logging.ERROR)
+
+state = load_state()
+
+# -------------------- KuCoin Public APIs --------------------
+import requests
+
+def fetch_price_kucoin(symbol: str) -> Optional[float]:
+    url = "https://api.kucoin.com/api/v1/market/orderbook/level1"
+    try:
+        r = requests.get(url, params={"symbol": symbol}, timeout=6)
+        r.raise_for_status()
+        data = (r.json() or {}).get("data", {})
+        return float(data.get("price"))
+    except Exception as e:
+        log(f"[WARN] fetch_price failed: {e}")
+        return None
+
+def fetch_klines_kucoin(symbol: str, ktype: str = "1min", limit: int = 120) -> Optional[List[dict]]:
+    """
+    Returns list of candles oldest->newest, each: {'ts':int,'open':f,'high':f,'low':f,'close':f,'vol':f}
+    KuCoin docs: /api/v1/market/candles?type=1min&symbol=XRP-USDT
+    API returns newest-first arrays: [time, open, close, high, low, volume, turnover]
+    """
+    url = "https://api.kucoin.com/api/v1/market/candles"
+    try:
+        r = requests.get(url, params={"type": ktype, "symbol": symbol}, timeout=8)
+        r.raise_for_status()
+        arr = r.json().get("data", [])
+        if not arr:
+            return None
+        # Newest-first -> reverse
+        arr.reverse()
+        out = []
+        for a in arr[-limit:]:
+            # a = [time, open, close, high, low, volume, turnover] as strings
+            ts = int(a[0]) * 1000 if len(a[0]) <= 10 else int(a[0])  # sometimes seconds
+            op, cl, hi, lo, vol = float(a[1]), float(a[2]), float(a[3]), float(a[4]), float(a[5])
+            out.append({"ts":ts, "open":op, "high":hi, "low":lo, "close":cl, "vol":vol})
+        return out
+    except Exception as e:
+        log(f"[WARN] fetch_klines failed: {e}")
+        return None
+
+# -------------------- Indicators --------------------
+def ema_series(values: List[float], period: int) -> List[float]:
+    out = []
+    k = 2 / (period + 1)
+    prev = None
+    for v in values:
+        prev = v if prev is None else (v * k + prev * (1 - k))
+        out.append(prev)
+    return out
+
+def rsi_series(closes: List[float], period: int = 14) -> List[float]:
+    if len(closes) < period + 1: return [50.0] * len(closes)
+    gains = [0.0]; losses = [0.0]
+    for i in range(1, len(closes)):
+        change = closes[i] - closes[i-1]
+        gains.append(max(0.0, change))
+        losses.append(max(0.0, -change))
+    # Wilder's smoothing
+    rsis = []
+    avg_gain = sum(gains[1:period+1]) / period
+    avg_loss = sum(losses[1:period+1]) / period
+    rs = (avg_gain / avg_loss) if avg_loss != 0 else float('inf')
+    rsis.extend([50.0]*(period))  # pad initial (not used)
+    rsis.append(100 - (100/(1+rs)))
+    for i in range(period+2, len(closes)+1):
+        gain = gains[i-1]; loss = losses[i-1]
+        avg_gain = (avg_gain*(period-1) + gain) / period
+        avg_loss = (avg_loss*(period-1) + loss) / period
+        rs = (avg_gain / avg_loss) if avg_loss != 0 else float('inf')
+        rsis.append(100 - (100/(1+rs)))
+    # pad to length
+    while len(rsis) < len(closes):
+        rsis.insert(0, 50.0)
+    return rsis
+
+def macd_series(closes: List[float], fast=MACD_FAST, slow=MACD_SLOW, signal=MACD_SIGNAL):
+    ema_f = ema_series(closes, fast)
+    ema_s = ema_series(closes, slow)
+    macd = [f - s for f, s in zip(ema_f, ema_s)]
+    signal_line = ema_series(macd, signal)
+    hist = [m - s for m, s in zip(macd, signal_line)]
+    return macd, signal_line, hist
+
+# -------------------- Order/Fill Helpers --------------------
+def on_buy_filled(price: float, qty: float):
+    state["position"] = "LONG"
+    state["entry_price"] = float(price)
+    state["qty"] = float(qty)
+    state["peak_price"] = float(price)
+    state["last_fill_ts"] = time.time()
+    log(f"[STATE] BUY filled @ {price:.6f} qty={qty:.4f} -> LONG")
+    save_state(state)
+
+def on_sell_filled(price: float):
+    entry = state["entry_price"] or price
+    pnl = (price - entry) * (state["qty"] or 0.0)
+    pnl_pct = (price/entry - 1.0) * 100.0 if entry else 0.0
+    log(f"[STATE] SELL filled @ {price:.6f} -> FLAT | PnL: {pnl:.4f} USDT ({pnl_pct:.2f}%)")
+    state["position"] = "FLAT"
+    state["entry_price"] = None
+    state["qty"] = 0.0
+    state["peak_price"] = None
+    state["last_fill_ts"] = time.time()
+    save_state(state)
+
+def simulate_buy(market_price: float, usdt_amount: float):
+    qty = max(0.1, math.floor((usdt_amount / market_price) * 10) / 10.0)
+    on_buy_filled(market_price, qty)
+
+def simulate_sell(market_price: float):
+    on_sell_filled(market_price)
+
+def place_real_buy(price: float):
+    log("[TODO] place_real_buy not implemented; SIMULATION=true for now.", logging.WARNING)
+
+def place_real_sell(price: float):
+    log("[TODO] place_real_sell not implemented; SIMULATION=true for now.", logging.WARNING)
+
+# -------------------- Exits --------------------
+def should_sell(price: float) -> Tuple[bool, str]:
+    if state["position"] != "LONG" or not state["entry_price"]:
+        return (False, "not in position")
+    entry = state["entry_price"]; peak = state["peak_price"] or entry
+    # TP
+    if price >= entry * (1 + TAKE_PROFIT_PCT):
+        return (True, f"take_profit {TAKE_PROFIT_PCT*100:.2f}%")
+    # Trailing from peak
+    if peak > entry and price <= peak * (1 - TRAILING_STOP_PCT):
+        return (True, f"trailing_stop {TRAILING_STOP_PCT*100:.2f}% from peak {peak:.6f}")
+    # SL
+    if price <= entry * (1 - STOP_LOSS_PCT):
+        return (True, f"stop_loss {STOP_LOSS_PCT*100:.2f}%")
+    return (False, f"hold entry={entry:.6f} peak={peak:.6f}")
+
+# -------------------- Entries (tight) --------------------
+def should_buy_tight(closes: List[float], highs: List[float], vols: List[float]) -> Tuple[bool, str]:
+    if len(closes) < max(EMA_SLOW, VOL_LOOKBACK, HH_LOOKBACK) + 5:
+        return (False, "insufficient_data")
+
+    # EMAs
+    ema_f = ema_series(closes, EMA_FAST)
+    ema_s = ema_series(closes, EMA_SLOW)
+    fast = ema_f[-1]; slow = ema_s[-1]
+    ema_gap = (fast/slow - 1.0) if slow else 0.0
+    ema_up = fast > slow and ema_gap >= EMA_GAP_MIN_PCT
+
+    # RSI
+    rsi = rsi_series(closes)
+    r_now = rsi[-1]
+    r_prev = rsi[-RSI_SLOPE_LOOKBACK] if len(rsi) >= RSI_SLOPE_LOOKBACK else rsi[0]
+    rsi_ok = (RSI_MIN <= r_now <= RSI_MAX) and (r_now > r_prev)
+
+    # MACD
+    macd, sig, hist = macd_series(closes, MACD_FAST, MACD_SLOW, MACD_SIGNAL)
+    macd_up = hist[-1] > 0 and (hist[-1] > hist[-3] if len(hist) > 3 else True)
+
+    # Volume
+    v_now = vols[-1]
+    v_avg = sum(vols[-VOL_LOOKBACK:]) / max(1, VOL_LOOKBACK)
+    vol_ok = v_now >= VOL_MULT * v_avg
+
+    # Optional breakout
+    breakout_ok = True
+    if USE_BREAKOUT:
+        hh = max(highs[-HH_LOOKBACK:])
+        breakout_ok = closes[-1] > hh
+
+    # Price above both EMAs
+    price_ok = closes[-1] > fast and closes[-1] > slow
+
+    all_ok = ema_up and rsi_ok and macd_up and vol_ok and breakout_ok and price_ok
+    reason = f"ema_up={ema_up} gap={ema_gap:.4%} rsi_ok={rsi_ok} rsi={r_now:.2f}->{r_prev:.2f} macd_up={macd_up} vol_ok={vol_ok} ({v_now:.2f}/{v_avg:.2f}) breakout={breakout_ok} price_ok={price_ok}"
+    return (all_ok, reason)
+
+# -------------------- Main --------------------
+def main():
+    log("=== xrpbot starting (tight entries) ===")
+    log(f"[PARAMS] symbol={SYMBOL} sim={SIMULATION} usdt={TRADE_AMOUNT_USDT} "
+        f"tp={TAKE_PROFIT_PCT} sl={STOP_LOSS_PCT} trail={TRAILING_STOP_PCT} "
+        f"cooldown={COOLDOWN_SEC}s poll={POLL_SEC}s "
+        f"ema_fast={EMA_FAST} ema_slow={EMA_SLOW} ema_gap_min={EMA_GAP_MIN_PCT:.4%} "
+        f"rsi=[{RSI_MIN},{RSI_MAX}] rsi_slope_lb={RSI_SLOPE_LOOKBACK} "
+        f"macd=({MACD_FAST},{MACD_SLOW},{MACD_SIGNAL}) vol_lb={VOL_LOOKBACK} vol_mult={VOL_MULT} "
+        f"breakout={USE_BREAKOUT} hh_lb={HH_LOOKBACK}")
+    log(f"[INIT] state={state}")
+
+    while True:
+        try:
+            now = time.time()
+            if now - state["last_fill_ts"] < COOLDOWN_SEC:
+                remain = COOLDOWN_SEC - int(now - state["last_fill_ts"])
+                log(f"[COOLDOWN] waiting {remain}s")
+                time.sleep(min(POLL_SEC, max(1, remain)))
+                continue
+
+            # Pull latest candles
+            candles = fetch_klines_kucoin(SYMBOL, "1min", limit=180)
+            if not candles or len(candles) < 60:
+                log("[WARN] not enough candles")
+                time.sleep(POLL_SEC)
+                continue
+
+            closes = [c["close"] for c in candles]
+            highs  = [c["high"]  for c in candles]
+            vols   = [c["vol"]   for c in candles]
+            price  = closes[-1]
+
+            # Track peak while LONG
+            if state["position"] == "LONG":
+                state["peak_price"] = max(state["peak_price"] or price, price)
+                if int(now) % 30 == 0:
+                    save_state(state)
+
+            # Logs
+            ema_f = ema_series(closes, EMA_FAST)[-1]
+            ema_s = ema_series(closes, EMA_SLOW)[-1]
+            log(f"[MARKET] price={price:.6f} ema_f={ema_f:.6f} ema_s={ema_s:.6f} vol={vols[-1]:.2f}")
+            log(f"[STATE] pos={state['position']} entry={state['entry_price']} peak={state['peak_price']} qty={state['qty']}")
+
+            if state["position"] == "FLAT":
+                buy, reason = should_buy_tight(closes, highs, vols)
+                if buy:
+                    log(f"[DECISION] BUY signal @ {price:.6f} | {reason}")
+                    if SIMULATION:
+                        simulate_buy(price, TRADE_AMOUNT_USDT)
+                    else:
+                        place_real_buy(price)  # then call on_buy_filled(fill_price, qty)
+                else:
+                    log(f"[DECISION] NO-BUY | {reason} | price={price:.6f}")
+
+            elif state["position"] == "LONG":
+                sell, sreason = should_sell(price)
+                log(f"[DECISION] LONG check SELL? {sell} | {sreason} | price={price:.6f} entry={state['entry_price'] if state['entry_price'] else None} peak={state['peak_price'] if state['peak_price'] else None}")
+                if sell:
+                    if SIMULATION:
+                        simulate_sell(price)
+                    else:
+                        place_real_sell(price)  # then on_sell_filled(fill_price)
+
+            time.sleep(POLL_SEC)
+
+        except KeyboardInterrupt:
+            log("[INFO] Stopping by user.")
+            break
+        except Exception as e:
+            log(f"[ERROR] loop exception: {e}\n{traceback.format_exc()}", logging.ERROR)
+            time.sleep(POLL_SEC)
+
+if __name__ == "__main__":
+    main()
+

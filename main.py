@@ -1,226 +1,249 @@
-import os
-import time
-import argparse
-import ccxt
-import pandas as pd
+#!/usr/bin/env python3
+# 5m momentum (with 15m confirm) + ATR trailing + break-even, single-position
+import os, time, json
 from datetime import datetime
-from ta.trend import EMAIndicator, MACD
-from ta.momentum import RSIIndicator
 
-# Optional sentiment – safe no-op if not present
+def load_dotenv(p):
+    try:
+        for ln in open(p):
+            ln=ln.strip()
+            if not ln or ln.startswith("#") or "=" not in ln: continue
+            k,v=ln.split("=",1); os.environ.setdefault(k.strip(), v.strip())
+    except FileNotFoundError: pass
+
+HERE=os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(HERE,".env"))
+
+SYMBOL_ENV=os.environ.get("SYMBOL","XRP-USDT"); COIN=SYMBOL_ENV.split("-")[0].lower()
+SYMBOL_CX=SYMBOL_ENV.replace("-","/"); FETCH_SYMBOL_CX=os.environ.get("FETCH_SYMBOL",SYMBOL_CX)
+SIM=os.environ.get("SIMULATION","true").lower()=="true"; USDT=float(os.environ.get("TRADE_AMOUNT_USDT","100"))
+POLL=int(os.environ.get("POLL_SECONDS","20"))
+
+# 5m core
+EMA_FAST=int(os.environ.get("EMA_FAST","10"))
+EMA_SLOW=int(os.environ.get("EMA_SLOW","20"))
+# 15m confirm
+MTF_FAST=int(os.environ.get("MTF_FAST","10"))
+MTF_SLOW=int(os.environ.get("MTF_SLOW","20"))
+USE_MTF=os.environ.get("USE_MTF","true").lower()=="true"
+
+# Risk/stop
+ATR_LEN=int(os.environ.get("ATR_LEN","14"))
+ATR_K=float(os.environ.get("ATR_K","1.0"))          # trail distance in ATR units
+BE_ARM_PCT=float(os.environ.get("BE_ARM_PCT","0.003"))
+TRAIL_ARM_PCT=float(os.environ.get("TRAIL_ARM_PCT","0.003"))
+SL_PCT=float(os.environ.get("SL_PCT","0.010"))
+MIN_HOLD=int(os.environ.get("MIN_HOLD_CANDLES","2"))
+COOLDOWN_C=int(os.environ.get("REENTRY_COOLDOWN_CANDLES","1"))
+
+LOG_DIR=os.path.join(HERE,"logs"); os.makedirs(LOG_DIR,exist_ok=True)
+LOG_TXT=os.path.join(LOG_DIR,f"{COIN}.txt"); STATE=os.path.join(LOG_DIR,"position_state.json")
+
+def log(msg):
+    ts=datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
+    line=f"[{ts}] {msg}"; print(line,flush=True)
+    try: open(LOG_TXT,"a").write(line+"\n")
+    except Exception: pass
+
+from position_guard import PositionGuard
+from trade_logger import TradeLogger
 try:
-    from sentiment_trigger import check_sentiment
+    from pb_gate_min import PB as _PB
+    PBG=_PB(log)
+    log(f"Pullback gate {'ENABLED' if (PBG and PBG.use) else 'DISABLED'} depth={getattr(PBG,'depth',0)} reclaim={getattr(PBG,'recl',0)} timeout_c={getattr(PBG,'to_c',0)}")
+except Exception as _e:
+    PBG=None; log(f'Pullback gate init failed: {_e}')
+
+try:
+    from pb_gate_min import PB as _PB
+    PBG=_PB(log)
 except Exception:
-    def check_sentiment():
-        return None
+    PBG=None
+# --- SAFE DEFAULTS for optional exchange vars ---
+try:
+    data_exchange
+except NameError:
+    data_exchange = None
+try:
+    FETCH_SYMBOL_CX
+except NameError:
+    FETCH_SYMBOL_CX = None
 
-from notifier import send_email
-from config import (
-    KUCOIN_API_KEY,
-    KUCOIN_SECRET_KEY,
-    KUCOIN_PASSPHRASE,
-    SIMULATION_MODE,
-    TRADE_AMOUNT_USDT,
-    EMAIL_ADDRESS,
-    TRADING_PAIR
-)
+# --- SAFE DEFAULTS for optional exchange vars ---
+try:
+    data_exchange
+except NameError:
+    data_exchange = None
+try:
+    FETCH_SYMBOL_CX
+except NameError:
+    FETCH_SYMBOL_CX = None
+from regime_filter import h1_uptrend_ok
+from regime_filter import h1_uptrend_ok
+guard=PositionGuard(STATE); tlog=TradeLogger(coin=COIN, log_dir=LOG_DIR)
 
-LOG_DIR = os.path.expanduser("~/xrp-kucoin-bot/logs")
-LOG_FILE = os.path.join(LOG_DIR, "xrp.txt")
-os.makedirs(LOG_DIR, exist_ok=True)
+data_ex=None; ex=None
+try:
+    import ccxt
+    data_ex=ccxt.kucoin(); data_ex.load_markets()
+except Exception as e: log(f"Public client unavailable: {e}")
+if not SIM:
+    try:
+        ex=ccxt.kucoin({"apiKey":os.environ.get("KUCOIN_API_KEY",""),
+                        "secret":os.environ.get("KUCOIN_API_SECRET",""),
+                        "password":os.environ.get("KUCOIN_API_PASSPHRASE",""),
+                        "options":{"defaultType":"spot"}})
+        ex.load_markets()
+        if SYMBOL_CX not in ex.markets: raise RuntimeError(f"{SYMBOL_CX} not listed")
+        log(f"Live ccxt ready for {SYMBOL_CX}")
+    except Exception as e:
+        log(f"Live init failed: {e}; SIM on"); SIM=True
+_last_ts=None
+def fetch_ohlcv(tf, limit=200):
+    global _last_ts
+    cli=data_ex or ex
+    if cli:
+        o=cli.fetch_ohlcv(FETCH_SYMBOL_CX if data_ex else SYMBOL_CX, timeframe=tf, limit=limit)
+        last_closed=o[-2][0]
+        if tf=="5m": _last_ts=last_closed
+        return o[:-1], last_closed  # drop forming
+    # fallback synthetic
+    last_closed=(_last_ts+300000) if _last_ts else int(time.time()//300*300000)
+    _last_ts=last_closed
+    return [[0,0,0,0,1.0,0],[last_closed,0,0,0,1.0,0]], last_closed
 
-class Position:
-    def __init__(self, symbol, allocation_usdt):
-        self.symbol = symbol
-        self.allocation_usdt = allocation_usdt
-        self.size = 0.0
-        self.entry = None
-        self.peak = None
-        self.open_ts = None
+def ema(vals,n):
+    if not vals: return 0.0
+    k=2.0/(n+1.0); e=vals[0]
+    for v in vals[1:]: e=v*k+e*(1-k)
+    return e
 
-    def open(self, price):
-        self.entry = float(price)
-        self.size = self.allocation_usdt / self.entry
-        self.peak = self.entry
-        self.open_ts = datetime.utcnow()
-        return self.size
+def atr(ohlcv,n):
+    # ohlcv: [ts, o, h, l, c, v]
+    if len(ohlcv)<n+1: return 0.0
+    trs=[]
+    prev_c=ohlcv[0][4]
+    for ts,o,h,l,c,v in ohlcv[1:]:
+        tr=max(h-l, abs(h-prev_c), abs(l-prev_c))
+        trs.append(tr); prev_c=c
+    return sum(trs[-n:])/float(n)
 
-    def update_peak(self, price):
-        if self.peak is None or price > self.peak:
-            self.peak = price
+def round_amt(a):
+    try:
+        if ex:
+            a=float(ex.amount_to_precision(SYMBOL_CX,a))
+            mn=ex.markets[SYMBOL_CX].get("limits",{}).get("amount",{}).get("min")
+            if mn and a<float(mn): a=float(mn)
+            return a
+    except Exception: pass
+    return float(f"{a:.6f}")
 
-    def unrealized_pnl_usdt(self, price):
-        return (price - self.entry) * self.size
+def buy(usdt, px):
+    qty=round_amt(usdt/px)
+    if SIM or ex is None:
+        log(f"SIM BUY ~{qty} @ ~{px} (USDT {usdt})"); return qty,px
+    od=ex.create_market_buy_order(SYMBOL_CX, qty)
+    return float(od.get("filled") or od.get("amount") or qty), float(od.get("average") or px)
 
-    def unrealized_pnl_pct(self, price):
-        return (price / self.entry - 1.0) * 100.0
+def sell(qty, px):
+    qty=round_amt(qty)
+    if SIM or ex is None:
+        log(f"SIM SELL ~{qty} @ ~{px}"); return qty,px
+    od=ex.create_market_sell_order(SYMBOL_CX, qty)
+    return float(od.get("filled") or od.get("amount") or qty), float(od.get("average") or px)
 
-    def close(self, price):
-        pnl_usdt = self.unrealized_pnl_usdt(price)
-        pnl_pct = self.unrealized_pnl_pct(price)
-        size = self.size
-        entry = self.entry
-        self.size = 0.0
-        self.entry = None
-        self.peak = None
-        self.open_ts = None
-        return size, entry, float(price), pnl_usdt, pnl_pct
+def load_state():
+    try: return json.load(open(STATE))
+    except Exception: return {"in_position":False,"qty":0.0,"avg_price":0.0}
 
-
-def log_line(msg: str):
-    ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S")
-    line = f"[{ts} UTC] {msg}"
-    print(line)
-    with open(LOG_FILE, "a") as f:
-        f.write(line + "\n")
-
-
-def connect_kucoin():
-    return ccxt.kucoin({
-        'apiKey': KUCOIN_API_KEY,
-        'secret': KUCOIN_SECRET_KEY,
-        'password': KUCOIN_PASSPHRASE,
-        'enableRateLimit': True
-    })
-
-
-def get_price(exchange, pair):
-    t = exchange.fetch_ticker(pair)
-    return float(t['last'])
-
-
-def get_candles(exchange, pair, tf='1h', limit=200):
-    data = exchange.fetch_ohlcv(pair, timeframe=tf, limit=limit)
-    df = pd.DataFrame(data, columns=["timestamp","open","high","low","close","volume"])
-    return df
-
-
-def analyze_trend(df):
-    df["ema_fast"] = EMAIndicator(close=df["close"], window=12).ema_indicator()
-    df["ema_slow"] = EMAIndicator(close=df["close"], window=26).ema_indicator()
-    macd_obj = MACD(close=df["close"], window_slow=26, window_fast=12, window_sign=9)
-    df["macd"] = macd_obj.macd()
-    df["macd_signal"] = macd_obj.macd_signal()
-    df["rsi"] = RSIIndicator(close=df["close"], window=14).rsi()
-
-    ema_fast = df["ema_fast"].iloc[-1]
-    ema_slow = df["ema_slow"].iloc[-1]
-    macd_val = df["macd"].iloc[-1]
-    macd_sig = df["macd_signal"].iloc[-1]
-    rsi = df["rsi"].iloc[-1]
-
-    if (ema_fast > ema_slow) and (macd_val > macd_sig) and (rsi > 50):
-        return "up"
-    elif (ema_fast < ema_slow) and (macd_val < macd_sig) and (rsi < 50):
-        return "down"
-    else:
-        return "neutral"
-
-
-def maybe_buy(position, price, trend, allocation_usdt):
-    if position.entry is not None:
-        return False
-    if trend == "up":
-        position.allocation_usdt = allocation_usdt
-        size = position.open(price)
-        msg = f"SIM BUY {position.symbol}: price={price:.4f}, size={size:.4f} XRP, spend={allocation_usdt:.2f} USDT"
-        log_line(msg)
-        send_email("XRP Bot: Simulated BUY", msg, EMAIL_ADDRESS)
-        return True
-    return False
-
-
-def maybe_sell(position, price, trailing_drop_pct=1.0, hard_stop_pct=1.0, min_profit_pct=1.5):
-    if position.entry is None:
-        return False
-
-    position.update_peak(price)
-
-    # Hard stop: sell if price <= entry * (1 - hard_stop_pct%)
-    stop_level = position.entry * (1.0 - hard_stop_pct / 100.0)
-    if price <= stop_level:
-        size, entry, exit_price, pnl_usdt, pnl_pct = position.close(price)
-        msg = (f"SIM SELL (STOP) {position.symbol}: exit={exit_price:.4f}, entry={entry:.4f}, "
-               f"size={size:.4f} XRP, PnL={pnl_usdt:.2f} USDT ({pnl_pct:.2f}%)")
-        log_line(msg)
-        send_email("XRP Bot: Simulated SELL (Stop)", msg, EMAIL_ADDRESS)
-        return True
-
-    # Trailing stop: only active after min profit is reached
-    gain_pct = (price / position.entry - 1.0) * 100.0
-    if gain_pct >= min_profit_pct and position.peak:
-        trail_level = position.peak * (1.0 - trailing_drop_pct / 100.0)
-        if price <= trail_level:
-            size, entry, exit_price, pnl_usdt, pnl_pct = position.close(price)
-            msg = (f"SIM SELL (TRAIL) {position.symbol}: exit={exit_price:.4f}, entry={entry:.4f}, "
-                   f"size={size:.4f} XRP, PnL={pnl_usdt:.2f} USDT ({pnl_pct:.2f}%)")
-            log_line(msg)
-            send_email("XRP Bot: Simulated SELL (Trail)", msg, EMAIL_ADDRESS)
-            return True
-
-    return False
-
-
-def main(loop=True, interval_sec=60, pair=TRADING_PAIR, allocation_usdt=100.0,
-         trailing_drop_pct=1.0, hard_stop_pct=1.0, min_profit_pct=1.5, shots=0):
-    exchange = connect_kucoin()
-    position = Position(pair, allocation_usdt)
-
-    cycles_left = shots if shots and shots > 0 else None
+def save_state(d):
+    try: json.dump(d, open(STATE,"w"))
+    except Exception: pass
+def loop():
+    log(f"=== START {COIN.upper()} | SIM={SIM} | 5m EMA {EMA_FAST}/{EMA_SLOW} + 15m EMA {MTF_FAST}/{MTF_SLOW} | ATR_K={ATR_K} ===")
+    last_candle=None; cooldown_until=0
+    st=load_state(); peak=st.get("peak", st.get("avg_price",0.0)); hold=st.get("hold_candles",0)
 
     while True:
         try:
-            price = get_price(exchange, pair)
-            candles = get_candles(exchange, pair, tf="1h", limit=150)
-            trend = analyze_trend(candles)
+            o5, ts5 = fetch_ohlcv("5m", limit=max(EMA_SLOW+40,80))
+            if ts5 == last_candle: time.sleep(POLL); continue
+            last_candle=ts5
+            closes=[c[4] for c in o5]; close=closes[-1]
+            fast=ema(closes[-(EMA_FAST+25):], EMA_FAST)
+            slow=ema(closes[-(EMA_SLOW+25):], EMA_SLOW)
+            atr5=atr(o5, ATR_LEN); trail_abs=max(1e-9, ATR_K*atr5)
 
-            log_line(f"INFO price={price:.4f} trend={trend} pos={'OPEN' if position.entry else 'FLAT'}")
+            # 15m confirm
+            ok_mtf=True
+            if USE_MTF:
+                o15,_=fetch_ohlcv("15m", limit=max(MTF_SLOW+20,60))
+                c15=[c[4] for c in o15]
+                f15=ema(c15[-(MTF_FAST+20):], MTF_FAST)
+                s15=ema(c15[-(MTF_SLOW+20):], MTF_SLOW)
+                ok_mtf = f15 > s15
 
-            alert = check_sentiment()
-            if alert:
-                send_email("XRP Bot: Sentiment Alert", alert, EMAIL_ADDRESS)
+            inpos=guard.in_position()
+            # H1 regime filter
+            try:
+                use_h1 = os.environ.get("USE_H1_FILTER","false").lower()=="true"
+                h1_len = int(os.environ.get("H1_SLOW","50"))
+                h1_min = float(os.environ.get("H1_SLOPE_MIN","0.0"))
+            except Exception:
+                use_h1=False; h1_len=50; h1_min=0.0
+            regime_ok = True
+            if use_h1:
+                cli = (locals().get("data_exchange") or exchange)
+                sym = ((locals().get("FETCH_SYMBOL_CX") or SYMBOL_CX))
+                regime_ok = h1_uptrend_ok(cli, sym, ema_len=h1_len, slope_min=h1_min)
 
-            if position.entry is None:
-                maybe_buy(position, price, trend, allocation_usdt)
+            # H1 regime filter (only gates entry)
+            try:
+                use_h1 = os.environ.get("USE_H1_FILTER","false").lower()=="true"
+                h1_len = int(os.environ.get("H1_SLOW","50"))
+                h1_min = float(os.environ.get("H1_SLOPE_MIN","0.0"))
+            except Exception:
+                use_h1=False; h1_len=50; h1_min=0.0
+            regime_ok = True
+            if use_h1:
+                cli = (locals().get("data_exchange") or exchange)
+                sym = ((locals().get("FETCH_SYMBOL_CX") or SYMBOL_CX))
+                regime_ok = h1_uptrend_ok(cli, sym, ema_len=h1_len, slope_min=h1_min)
+                if not regime_ok:
+                    log(f"H1 filter: slope<{h1_min} skipping buys this candle")
+            if not inpos and regime_ok:
+                if ts5 >= cooldown_until and fast>slow and close>slow and ok_mtf:
+                    qty,px=buy(USDT, close)
+                    guard.enter(qty=qty, avg_price=px); tlog.record_buy(qty=qty, price_usdt=px)
+                    peak=px; hold=0
+                    s=load_state(); s.update({"peak":peak,"hold_candles":0}); save_state(s)
+                    log(f"BUY ts={ts5} qty={qty} price={px} fast={fast:.5f} slow={slow:.5f} mtf={ok_mtf}")
             else:
-                maybe_sell(position, price, trailing_drop_pct, hard_stop_pct, min_profit_pct)
+                s=load_state(); entry=s.get("avg_price",close); qty=s.get("qty",0.0)
+                hold+=1
+                if close>peak: peak=close
+                s.update({"peak":peak,"hold_candles":hold}); save_state(s)
 
+                chg=(close-entry)/entry
+                armed = chg>=TRAIL_ARM_PCT
+                be_armed = chg>=BE_ARM_PCT
+                drawdn=(close-peak)/peak if peak else 0.0
+
+                # dynamic trail: if armed and price < (peak - trail_abs), exit
+                hit_trail = armed and (peak - close) >= trail_abs and hold>=MIN_HOLD
+                hit_be = be_armed and close <= entry and hold>=MIN_HOLD
+                hit_sl = chg <= -SL_PCT and hold>=1
+
+                if hit_trail or hit_be or hit_sl:
+                    q,px=sell(qty, close); tlog.record_sell(qty=q, price_usdt=px); guard.exit()
+                    log(f"SELL ts={ts5} qty={q} price={px} chg={chg:.4%} peak={peak:.5f} trail_abs={trail_abs:.5f} reason={'TRAIL' if hit_trail else ('BE' if hit_be else 'SL')}")
+                    cooldown_until = ts5 + COOLDOWN_C*300000
+                    peak=0.0; hold=0; s=load_state(); s.update({"peak":0.0,"hold_candles":0}); save_state(s)
+
+            time.sleep(POLL)
+        except KeyboardInterrupt:
+            log("Stop requested."); break
         except Exception as e:
-            log_line(f"ERROR {str(e)}")
+            log(f"ERROR: {e}"); time.sleep(POLL)
 
-        if cycles_left is not None:
-            cycles_left -= 1
-            if cycles_left <= 0:
-                break
-
-        if not loop and cycles_left is None:
-            break
-
-        time.sleep(interval_sec)
-
-
-if __name__ == "__main__":
-    p = argparse.ArgumentParser()
-    p.add_argument("--pair", default=TRADING_PAIR)
-    p.add_argument("--loop", action="store_true", help="run forever")
-    p.add_argument("--interval", type=int, default=60, help="seconds between cycles")
-    p.add_argument("--allocation", type=float, default=100.0, help="USDT per trade in simulation")
-    p.add_argument("--trail", type=float, default=1.0, help="trailing drop percent")
-    p.add_argument("--stop", type=float, default=1.0, help="hard stop percent from entry")
-    p.add_argument("--min-profit", type=float, default=1.5, help="min profit %% before trailing activates")
-    p.add_argument("--shots", type=int, default=0, help="run N cycles then exit (overrides --loop)")
-    args = p.parse_args()
-
-    os.makedirs(LOG_DIR, exist_ok=True)
-    if not os.path.exists(LOG_FILE):
-        open(LOG_FILE, "a").close()
-
-    main(loop=args.loop,
-         interval_sec=args.interval,
-         pair=args.pair,
-         allocation_usdt=args.allocation,
-         trailing_drop_pct=args.trail,
-         hard_stop_pct=args.stop,
-         min_profit_pct=args.min_profit,
-         shots=args.shots)
-
+if __name__=="__main__": loop()
