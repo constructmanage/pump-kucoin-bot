@@ -3,3 +3,8 @@
 __pycache__/
 *.log
 logs/
+.env
+*.pem
+__pycache__/
+*.log
+logs/
